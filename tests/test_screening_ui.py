@@ -26,9 +26,17 @@ def test_only_current_signals_appear_in_their_respective_lists(monkeypatch):
     try:
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=30)
         assert not app.exception
-        assert [opt.split(" - ")[0] for opt in app.selectbox(key="selected_stock").options] == ["2330"]
-        watch = next(box for box in app.expander if "拉回觀察名單" in box.label)
-        assert watch.dataframe[0].value["股票代號"].tolist() == ["2317"]
-        assert any("2/4" in item.value for item in app.sidebar.caption)
+        assert app.radio(key="selected_stock").value == "2330"
+        assert len(app.radio(key="selected_stock").options) == 1
+        assert app.radio(key="pool").options == ["正式入選  1", "觀察名單  1"]
+        assert any("2 / 4" in block.proto.body for block in app.get("html"))
+        app.radio(key="pool").set_value("觀察名單").run(timeout=30)
+        assert not app.exception
+        assert app.radio(key="watch_stock").value == "2317"
+        assert len(app.radio(key="watch_stock").options) == 1
+        assert any("等待轉強" in block.proto.body for block in app.get("html"))
+        app.radio(key="pool").set_value("正式入選").run(timeout=30)
+        assert app.radio(key="selected_stock").value == "2330"
+        assert any("本次回測從今日收盤價起算" in block.proto.body for block in app.get("html"))
     finally:
         st.cache_data.clear()

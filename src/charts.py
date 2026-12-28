@@ -1,332 +1,174 @@
-"""
-src/charts.py
-視覺化圖表渲染模組
+"""個股價格、量價條件與正式入選統計。"""
 
-負責 K 線圖、成交量圖、勝率統計、技術診斷的 Streamlit 渲染。
-"""
-
-import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from src.strategies import calculate_screen_win_rate
+import streamlit as st
+
+from src.landscape import signal_banner
+from src.config_manager import get_strategy_config
+from src.strategies import calculate_screen_win_rate, process_timeframe_and_ma
+
+UP = "#d44254"
+DOWN = "#09856d"
+FAST = "#dc8614"
+SLOW = "#3466d8"
 
 
-def render_kline_chart(
-    stock_id: str,
-    strategy_name: str,
-    stock_dict: dict,
-    stock_name_map: dict,
-    i18n: dict,
-    entry_pattern: str,
-    min_volume_sheets: int,
-    price_range: str,
-    exclude_emerging: bool,
-) -> None:
-    """
-    渲染單一股票的 K 線圖、勝率統計、技術診斷
-    
-    Args:
-        stock_id: 股票代號
-        strategy_name: 策略名稱
-        stock_dict: 全市場資料字典
-        stock_name_map: 股票名稱對照表
-        i18n: 語言包字典
-    """
-    from src.config_manager import get_strategy_config
-    
-    cfg = get_strategy_config(strategy_name)
-    timeframe = cfg["timeframe"]
-    short_ma = cfg["short_ma"]
-    long_ma = cfg["long_ma"]
+def price_change(closes: pd.Series) -> tuple[str, str]:
+    previous, current = closes.iloc[-2:]
+    if pd.isna(previous) or previous == 0 or pd.isna(current):
+        return "—", "gray"
+    pct = (current - previous) / previous * 100
+    if pct == 0:
+        return "0.00%", "gray"
+    return f"{pct:+.2f}%", "red" if pct > 0 else "green"
 
-    df_raw = stock_dict.get(stock_id)
-    if df_raw is None:
-        return
 
-    # 重新計算該股票在該策略下的指標
-    df_selected = process_timeframe_for_chart(df_raw, timeframe, short_ma, long_ma)
+def make_chart(data, cfg, periods, unit):
+    frame = data.tail(periods)
+    dates = frame.index.strftime("%Y-%m-%d").tolist()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                        vertical_spacing=0.055, row_heights=[0.78, 0.22])
+    hover = [
+        f"<b>{date}</b><br>開 {row.Open:,.2f}　高 {row.High:,.2f}"
+        f"<br>低 {row.Low:,.2f}　收 {row.Close:,.2f}"
+        f"<br>MA{cfg['short_ma']}　{row.MA_short:,.2f}"
+        f"<br>MA{cfg['long_ma']}　{row.MA_long:,.2f}"
+        f"<br>成交量 {row.Volume // 1000:,.0f} 張"
+        for date, row in zip(dates, frame.itertuples())
+    ]
+    fig.add_trace(go.Candlestick(
+        x=dates, open=frame.Open, high=frame.High, low=frame.Low, close=frame.Close,
+        increasing=dict(line=dict(color=UP, width=1.2), fillcolor=UP),
+        decreasing=dict(line=dict(color=DOWN, width=1.2), fillcolor=DOWN),
+        name=f"{unit} K", text=hover, hoverinfo="text",
+    ), row=1, col=1)
+    for series, color, period in (("MA_short", FAST, cfg["short_ma"]),
+                                  ("MA_long", SLOW, cfg["long_ma"])):
+        fig.add_trace(go.Scatter(
+            x=dates, y=frame[series], mode="lines", name=f"MA{period}",
+            line=dict(color=color, width=1.8), hoverinfo="skip",
+        ), row=1, col=1)
 
-    # 🎯 傳入 strategy_name 以支援多空雙向勝率計算
-    stats, trade_logs_df = calculate_screen_win_rate(
-        df_raw, stock_id, strategy_name, entry_pattern, min_volume_sheets,
-        price_range, exclude_emerging, i18n,
-    )
-    latest_close = df_selected["Close"].iloc[-1]
-    prev_close = df_selected["Close"].iloc[-2]
-    price_change_pct = ((latest_close - prev_close) / prev_close) * 100
-    is_price_up = price_change_pct >= 0
-    is_vol_low = df_selected["Volume"].iloc[-1] < df_selected["Vol_MA20"].iloc[-1]
-    long_ma_val = df_selected["MA_long"].iloc[-1]
-
-    # ========== 勝率統計區 ==========
-    col_stat, col_diag = st.columns([1, 1])
-    with col_stat:
-        st.markdown(f"##### {i18n['win_rate_header']}")
-        if stats:
-            m1, m2, m3 = st.columns(3)
-            unit = "週" if timeframe == "W" else "日"
-            for column, hold_bars in zip((m1, m2, m3), (5, 10, 20)):
-                label = f"{hold_bars}{unit}勝率"
-                if stats.get(f"samples_{hold_bars}d", 0):
-                    column.metric(
-                        label, f"{stats[f'win_rate_{hold_bars}d']}%",
-                        f"平均報酬 {stats[f'avg_ret_{hold_bars}d']}%",
-                    )
-                    column.caption(f"已結算 {stats[f'samples_{hold_bars}d']} 筆")
-                else:
-                    column.metric(label, "樣本不足")
-            st.caption(i18n["signals_count_msg"].format(count=stats["total_signals"]))
-        else:
-            st.info(i18n["no_sample_msg"])
-
-    # ========== 技術面診斷區 ==========
-    with col_diag:
-        st.markdown(f"##### {i18n['diag_header']}")
-        if is_price_up and is_vol_low:
-            st.success(i18n["diag_bull_up_lowvol"].format(pct=price_change_pct, ma_val=long_ma_val, long_ma=long_ma))
-        elif is_price_up:
-            st.success(i18n["diag_bull_up_highvol"].format(pct=price_change_pct))
-        elif is_vol_low:
-            st.info(i18n["diag_bull_down_lowvol"].format(pct=price_change_pct, ma_val=long_ma_val))
-        else:
-            st.warning(i18n["diag_bull_down_highvol"].format(pct=price_change_pct, ma_val=long_ma_val))
-
-    # ========== 歷史交易明細展開區 ==========
-    if trade_logs_df is not None and not trade_logs_df.empty:
-        with st.expander(i18n["expander_logs"]):
-            st.dataframe(trade_logs_df, use_container_width=True)
-    st.divider()
-
-    # ========== K 線圖繪製 ==========
-    is_short_strategy = "空" in strategy_name or "死" in strategy_name
-    df_selected["Golden_Cross"] = (
-        (df_selected["MA_short"] > df_selected["MA_long"]) & 
-        (df_selected["MA_short"].shift(1) <= df_selected["MA_long"].shift(1))
-    )
-    df_selected["Death_Cross"] = (
-        (df_selected["MA_short"] < df_selected["MA_long"]) & 
-        (df_selected["MA_short"].shift(1) >= df_selected["MA_long"].shift(1))
-    )
-
-    df_chart = df_selected.tail(90).reset_index()
-    df_chart["Volume_Sheets"] = df_chart["Volume"] // 1000
-    df_chart["Prev_Close"] = df_chart["Close"].shift(1).fillna(df_chart["Open"])
-
-    date_strings = df_chart["Date"].dt.strftime("%Y-%m-%d").tolist()
-    x_vals = date_strings
-
-    vol_hover_texts = []
-    combined_texts = []
-    tf_label = "周" if timeframe == "W" else "日"
-
-    for idx, row in df_chart.iterrows():
-        vol_hover_texts.append(f"<b>{date_strings[idx]} ({tf_label}K)</b><br>成交量: {row['Volume_Sheets']:,} 張")
-
-        prev_c = row["Prev_Close"]
-        
-        def get_color_str(val, base):
-            if val > base:
-                return f"<span style='color:#ef5350;'>{val:.2f} ▲</span>"
-            elif val < base:
-                return f"<span style='color:#26a69a;'>{val:.2f} ▼</span>"
-            else:
-                return f"<span style='color:#ffffff;'>{val:.2f}</span>"
-
-        open_html = get_color_str(row["Open"], prev_c)
-        high_html = get_color_str(row["High"], prev_c)
-        low_html = get_color_str(row["Low"], prev_c)
-        close_html = get_color_str(row["Close"], prev_c)
-
-        text = (
-            f"<b>{date_strings[idx]} ({tf_label}K)</b><br><br>"
-            f"{i18n['chart_open']}: {open_html}<br>"
-            f"{i18n['chart_high']}: {high_html}<br>"
-            f"{i18n['chart_low']}: {low_html}<br>"
-            f"{i18n['chart_close']}: {close_html}<br><br>"
-            f"<span style='color:#ffa726;'>{short_ma}{tf_label}MA: {row['MA_short']:.2f}</span><br>"
-            f"<span style='color:#42a5f5;'>{long_ma}{tf_label}MA: {row['MA_long']:.2f}</span>"
-        )
-        combined_texts.append(text)
-
-    fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.7, 0.3]
-    )
-
-    # 價格軌跡
-    fig.add_trace(
-        go.Scatter(
-            x=x_vals,
-            y=df_chart["Close"],
-            mode="lines",
-            line=dict(color="rgba(0,0,0,0)"),
-            text=combined_texts,
-            hovertemplate="%{text}<extra></extra>",
-            showlegend=False,
-            hoverinfo="text",
-        ),
-        row=1,
-        col=1,
-    )
-
-    # K 線圖
-    fig.add_trace(
-        go.Candlestick(
-            x=x_vals,
-            open=df_chart["Open"],
-            high=df_chart["High"],
-            low=df_chart["Low"],
-            close=df_chart["Close"],
-            name=f"{tf_label}K線",
-            increasing_line_color="#ef5350",
-            decreasing_line_color="#26a69a",
-            hoverinfo="skip",
-        ),
-        row=1,
-        col=1,
-    )
-
-    # 短均線
-    fig.add_trace(
-        go.Scatter(
-            x=x_vals,
-            y=df_chart["MA_short"],
-            name=f"{short_ma}{tf_label}MA",
-            line=dict(color="orange", width=1.5),
-            hoverinfo="skip",
-        ),
-        row=1,
-        col=1,
-    )
-
-    # 長均線
-    fig.add_trace(
-        go.Scatter(
-            x=x_vals,
-            y=df_chart["MA_long"],
-            name=f"{long_ma}{tf_label}MA",
-            line=dict(color="#42a5f5", width=1.5),
-            hoverinfo="skip",
-        ),
-        row=1,
-        col=1,
-    )
-
-    # 🎯 標註訊號箭頭 (在 K 線圖上疊加)
-    if not is_short_strategy:
-        df_golden = df_chart[df_chart["Golden_Cross"]]
-        if not df_golden.empty:
-            golden_x = df_golden["Date"].dt.strftime("%Y-%m-%d").tolist()
-            golden_y = df_golden["Low"] * 0.98
-            fig.add_trace(
-                go.Scatter(
-                    x=golden_x,
-                    y=golden_y,
-                    mode="markers",
-                    marker=dict(symbol="triangle-up", color="#ef5350", size=14, line=dict(width=1, color="white")),
-                    name="黃金交叉",
-                    hoverinfo="skip"
-                ),
-                row=1,
-                col=1,
-            )
-    else:
-        df_death = df_chart[df_chart["Death_Cross"]]
-        if not df_death.empty:
-            death_x = df_death["Date"].dt.strftime("%Y-%m-%d").tolist()
-            death_y = df_death["High"] * 1.02
-            fig.add_trace(
-                go.Scatter(
-                    x=death_x,
-                    y=death_y,
-                    mode="markers",
-                    marker=dict(symbol="triangle-down", color="#26a69a", size=14, line=dict(width=1, color="white")),
-                    name="死亡交叉",
-                    hoverinfo="skip"
-                ),
-                row=1,
-                col=1,
-            )
-
-    # 成交量柱狀圖
-    price_diff = df_chart["Close"].diff().fillna(0)
-    vol_colors = ["#ef5350" if diff >= 0 else "#26a69a" for diff in price_diff]
-    fig.add_trace(
-        go.Bar(
-            x=x_vals,
-            y=df_chart["Volume_Sheets"],
-            name=i18n["chart_vol"],
-            marker_color=vol_colors,
-            opacity=0.7,
-            hoverinfo="text",
-            hovertext=vol_hover_texts,
-        ),
-        row=2,
-        col=1,
-    )
-
+    spread = data.MA_short - data.MA_long
+    bullish = spread.iloc[-1] > 0
+    crossing = ((spread > 0) & (spread.shift() <= 0) if bullish else
+                (spread < 0) & (spread.shift() >= 0))
+    points = frame.loc[crossing.reindex(frame.index)]
+    if not points.empty:
+        label = "黃金交叉" if bullish else "死亡交叉"
+        fig.add_trace(go.Scatter(
+            x=points.index.strftime("%Y-%m-%d").tolist(),
+            y=points.Low * 0.985 if bullish else points.High * 1.015,
+            mode="markers", name=label, hovertemplate=label + "<extra></extra>",
+            marker=dict(symbol="triangle-up" if bullish else "triangle-down",
+                        size=11, color="#253b66"),
+        ), row=1, col=1)
+    colors = [UP if c >= o else DOWN for c, o in zip(frame.Close, frame.Open)]
+    fig.add_trace(go.Bar(
+        x=dates, y=frame.Volume // 1000, marker_color=colors, opacity=0.65,
+        name="成交量", hovertemplate="%{x}<br>成交量 %{y:,.0f} 張<extra></extra>",
+    ), row=2, col=1)
     fig.update_layout(
-        hovermode="x",
-        hoverdistance=100,
-        spikedistance=1000,
-        height=500,
-        margin=dict(l=10, r=10, t=30, b=10),
-        xaxis_rangeslider_visible=False,
-        legend=dict(
-            orientation="h",
-            yanchor="top",
-            y=0.99,
-            xanchor="left",
-            x=0.01,
-            bgcolor="rgba(0,0,0,0)",
-        ),
+        template="plotly_white", showlegend=False, height=338, hovermode="x",
+        xaxis_rangeslider_visible=False, margin=dict(l=5, r=5, t=8, b=8),
+        font=dict(family="Inter, Microsoft JhengHei, sans-serif", size=12, color="#526781"),
+        hoverlabel=dict(bgcolor="#132947", font_color="white"),
+        paper_bgcolor="white", plot_bgcolor="white", bargap=0.32,
     )
-
-    fig.update_xaxes(type="category", showspikes=True, spikethickness=1, spikemode="across", spikedash="dash")
-
-    step = max(1, len(x_vals) // 10)
-    fig.update_xaxes(
-        tickmode="array",
-        tickvals=x_vals[::step],
-        ticktext=x_vals[::step],
-        tickangle=-30,
-        row=2,
-        col=1,
-    )
-
-    st.plotly_chart(fig, width="stretch", use_container_width=True)
+    fig.update_yaxes(side="right", gridcolor="#e9eff5", zeroline=False, nticks=6)
+    fig.update_yaxes(nticks=3, row=2, col=1)
+    fig.update_xaxes(type="category", showgrid=False, showspikes=True, spikethickness=1,
+                     spikemode="across", spikedash="dot", spikecolor="#69809a")
+    step = max(1, len(dates) // 5)
+    ticks = dates[::step][:5]
+    fig.update_xaxes(tickmode="array", tickvals=ticks,
+                     ticktext=[date[5:].replace("-", "/") for date in ticks], row=2, col=1)
+    return fig
 
 
-# ==========================================
-# 內部輔助函式 (為了保持介面整潔，放在模組內部)
-# ==========================================
-def process_timeframe_for_chart(
-    df: pd.DataFrame,
-    timeframe: str,
-    short_ma: int,
-    long_ma: int
-) -> pd.DataFrame:
-    """為圖表處理時間框架與均線 (內部使用)"""
-    df_work = df.copy()
-    if not isinstance(df_work.index, pd.DatetimeIndex):
-        if "Date" in df_work.columns:
-            df_work = df_work.set_index("Date")
-        df_work.index = pd.to_datetime(df_work.index)
-    df_work = df_work.sort_index()
-    df_work = df_work[~df_work.index.duplicated(keep='last')]
-    
-    if timeframe == "W":
-        df_resampled = df_work.resample("W-FRI").agg({
-            "Open": "first",
-            "High": "max",
-            "Low": "min",
-            "Close": "last",
-            "Volume": "sum",
-        }).dropna()
-    else:
-        df_resampled = df_work
+def signal_detail(data, pattern, watching, long_ma):
+    last = data.iloc[-1]
+    if "拉回支撐" in pattern:
+        threshold = data.High.iloc[-2]
+        status = "尚未高於" if watching else "已高於"
+        note = (f"下個交易日收盤須高於今日高點 {last.High:,.2f} 元，並持續符合策略。"
+                if watching else "本次回測從今日收盤價起算。")
+        return (f"收盤 {last.Close:,.2f} 元{status}前日高點 {threshold:,.2f} 元。{note}")
+    if "反彈遇壓" in pattern:
+        return f"成交量低於 20 期均量，收盤低於 MA{long_ma} 或與其持平，距離在 8% 以內。"
+    high = "強勢創高" in pattern
+    level = data.High.iloc[-21:-1].max() if high else data.Low.iloc[-21:-1].min()
+    return f"收盤{'達到或高於' if high else '達到或低於'}前 20 期{'高' if high else '低'}點 {level:,.2f} 元，成交量達 20 期均量的 1.2 倍以上。"
 
-    df_resampled["MA_short"] = df_resampled["Close"].rolling(window=short_ma).mean()
-    df_resampled["MA_long"] = df_resampled["Close"].rolling(window=long_ma).mean()
-    df_resampled["Vol_MA20"] = df_resampled["Volume"].rolling(window=20).mean()
-    return df_resampled
+
+@st.cache_data(max_entries=128, ttl=3600, show_spinner=False)
+def replay(data, stock_id, strategy, pattern, min_vol, price, exclude, i18n):
+    return calculate_screen_win_rate(data, stock_id, strategy, pattern, min_vol, price, exclude, i18n)
+
+
+def show_history(stats, logs, unit, watching):
+    total = stats["total_signals"] if stats else 0
+    items = []
+    for n in (5, 10, 20):
+        count = stats[f"samples_{n}d"] if stats else 0
+        rate = f"{stats[f'win_rate_{n}d']:.1f}%" if count else "—"
+        note = (f"{count} 筆結算 · 平均 {stats[f'avg_ret_{n}d']:+.2f}%" if count else "尚無已結算樣本")
+        items.append(f"<div>{n} {unit}勝率<b>{rate}</b><small>{note}</small></div>")
+    st.html(f"""
+    <div class="history-head"><h3>歷史勝率</h3><span>近一年 · 正式入選 {total} 次</span></div>
+    <div class="rates">{''.join(items)}</div>""")
+    if watching:
+        st.caption("觀察期間不計入勝率，僅統計相同條件下過去正式入選的紀錄。")
+    if logs is not None and not logs.empty:
+        with st.expander("歷史入選與報酬明細"):
+            st.dataframe(logs, hide_index=True)
+
+
+def render_kline_chart(stock_id, strategy_name, stock_dict, stock_name_map, i18n,
+                       entry_pattern, min_volume_sheets, price_range, exclude_emerging,
+                       *, watching=False, recent=False):
+    cfg = get_strategy_config(strategy_name)
+    raw = stock_dict[stock_id]
+    unit = "週" if cfg["timeframe"] == "W" else "日"
+    data = process_timeframe_and_ma(raw, cfg["timeframe"], cfg["short_ma"], cfg["long_ma"])
+    last = data.iloc[-1]
+    change, tone = price_change(data.Close)
+    name = stock_name_map.get(stock_id, "未命名")
+    detail = signal_detail(data, entry_pattern, watching, cfg["long_ma"])
+    with st.container(key="analysis"):
+        st.html(signal_banner(name, stock_id, data, change, tone, entry_pattern, watching,
+                              short="空" in strategy_name))
+        st.html(f"""<div class="ohlc">
+            <span>開 <b>{last.Open:,.2f}</b></span><span>高 <b>{last.High:,.2f}</b></span>
+            <span>低 <b>{last.Low:,.2f}</b></span><span>成交量 <b>{last.Volume // 1000:,.0f} 張</b></span>
+          </div>""")
+        with st.container(key="chartbar"):
+            legend, range_picker = st.columns([2.2, 1])
+            with legend:
+                st.html(f"""<div class="legend"><b>{unit} K</b>
+                  <span style="--line:{FAST}">MA{cfg['short_ma']}　{last.MA_short:,.2f}</span>
+                  <span style="--line:{SLOW}">MA{cfg['long_ma']}　{last.MA_long:,.2f}</span></div>""")
+            with range_picker:
+                periods = st.radio("顯示期數", [30, 60, 90], index=1,
+                                   format_func=lambda n: f"{n}{unit}", horizontal=True,
+                                   label_visibility="collapsed")
+        fig = make_chart(data, cfg, periods, unit)
+        if watching:
+            fig.add_hline(y=last.High, row=1, col=1, line_dash="dot", line_color="#bf7416",
+                          annotation_text=f"轉強門檻 {last.High:,.2f}", annotation_position="bottom left",
+                          annotation_bgcolor="#fff2d5", annotation_font_color="#874c00")
+        st.plotly_chart(fig, theme=None, use_container_width=True,
+                        config={"displaylogo": False, "scrollZoom": False, "displayModeBar": "hover"})
+        cross = "黃金交叉" if "多" in strategy_name else "死亡交叉"
+        timing = "近 3 個交易日" if recent else ""
+        volume = f"{last.Volume / last.Vol_MA20:.2f} 倍" if last.Vol_MA20 > 0 else "—"
+        with st.expander("入選條件與量價細節"):
+            st.write(detail)
+            st.caption(f"{timing}{cross}　·　{unit}漲跌 {change}　·　量為 20 期均量的 {volume}")
+    with st.container(key="history"):
+        with st.spinner("正在回算近一年正式入選紀錄…"):
+            stats, logs = replay(raw, stock_id, strategy_name, entry_pattern, min_volume_sheets,
+                                 price_range, exclude_emerging, i18n)
+        show_history(stats, logs, unit, watching)

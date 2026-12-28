@@ -50,6 +50,27 @@ VOLUME_SHRINK_RATIO = 1.0
 VOLUME_SURGE_RATIO = 1.2
 
 
+def pool_conditions(scan_df, min_volume_sheets, price_range, exclude_emerging):
+    """Share the exact per-stock gates between filtering and the diagnostic report."""
+    checks = {"20 日均量": scan_df["20日均量(張)"] >= min_volume_sheets}
+    if price_range == "高價股(100元以上)":
+        checks["股價區間"] = scan_df["最新收盤價"] >= 100
+    elif price_range == "低價股(100元以下)":
+        checks["股價區間"] = scan_df["最新收盤價"] < 100
+    else:
+        raise ValueError(f"未知的股價區間: {price_range}")
+    if exclude_emerging:
+        checks["交易市場"] = ~scan_df["Is_Emerging"]
+    return checks
+
+
+def filter_pool(scan_df, min_volume_sheets, price_range, exclude_emerging):
+    if scan_df.empty:
+        return scan_df.copy()
+    checks = pool_conditions(scan_df, min_volume_sheets, price_range, exclude_emerging)
+    return scan_df[pd.DataFrame(checks).all(axis=1)]
+
+
 def filter_scan_results(
     scan_df: pd.DataFrame,
     entry_pattern: str,
@@ -62,16 +83,7 @@ def filter_scan_results(
     if scan_df.empty:
         return scan_df.copy()
 
-    filtered = scan_df[scan_df["20日均量(張)"] >= min_volume_sheets]
-    if price_range == "高價股(100元以上)":
-        filtered = filtered[filtered["最新收盤價"] >= 100]
-    elif price_range == "低價股(100元以下)":
-        filtered = filtered[filtered["最新收盤價"] < 100]
-    else:
-        raise ValueError(f"未知的股價區間: {price_range}")
-
-    if exclude_emerging:
-        filtered = filtered[~filtered["Is_Emerging"]]
+    filtered = filter_pool(scan_df, min_volume_sheets, price_range, exclude_emerging)
 
     if "強勢創高" in entry_pattern or "弱勢破底" in entry_pattern:
         return filtered[
@@ -148,7 +160,7 @@ def calculate_historical_win_rate(
         short_ma: 短均線週期
         long_ma: 長均線週期
         signal_type: "多方" 或 "空方"
-        n_days: 近期交叉天數窗口
+        n_days: 交叉後最多經過幾根日 K，交叉當日為第 0 日
         threshold: 均線容錯極限 (%)
         i18n: 語言包字典 (用於日誌欄位名稱)
 
@@ -175,7 +187,7 @@ def calculate_historical_win_rate(
         order = df_calc["MA_short"] > df_calc["MA_long"]
         win_condition = lambda ret: ret > 0  # 做多獲利：價格上漲算贏
 
-    recent_cross = cross.rolling(window=n_days).max() > 0
+    recent_cross = cross.rolling(window=n_days + 1, min_periods=1).max() > 0
     price_near = (abs(df_calc["Close"] - df_calc["MA_long"]) / df_calc["MA_long"]) <= threshold
     signal_mask = recent_cross & order & price_near
     entry_signals = signal_mask & (~signal_mask.shift(1, fill_value=False))
@@ -223,12 +235,11 @@ def calculate_historical_win_rate(
     return summary, df_logs
 
 
-def long_pullback_state(df: pd.DataFrame) -> str:
-    """Classify the last bar using only the breakout and bars that follow it."""
-    close = df["Close"]
-    high = df["High"]
-    volume = df["Volume"]
-    breakout = (close > high.shift().rolling(20).max()) & (volume >= VOLUME_SURGE_RATIO * df["Vol_MA20"])
+def long_pullback_state(df: pd.DataFrame, events: list | None = None) -> str:
+    """Trace the same ordered events used for scanning, only when requested."""
+    close, high, volume = df["Close"], df["High"], df["Volume"]
+    prior_high = high.shift().rolling(20).max()
+    breakout = (close > prior_high) & (volume >= VOLUME_SURGE_RATIO * df["Vol_MA20"])
     pullback = (
         (close < close.shift()) & (volume < df["Vol_MA20"])
         & ((close / df["MA_long"] - 1).between(0, 0.08))
@@ -237,13 +248,29 @@ def long_pullback_state(df: pd.DataFrame) -> str:
     for pos in range(max(1, len(df) - 21), len(df)):
         confirmed = watching and close.iloc[pos] > high.iloc[pos - 1]
         if confirmed and pos == len(df) - 1:
-            return "正式入選"
-        if breakout.iloc[pos]:
+            event = "轉強確認"
+        elif breakout.iloc[pos]:
             armed, watching = True, False
+            event = "帶量突破"
         elif confirmed or close.iloc[pos] < df["MA_long"].iloc[pos]:
+            event = "先前已轉強" if confirmed else ("跌破長均線" if armed else "")
             armed = watching = False
         elif armed and pullback.iloc[pos]:
             watching = True
+            event = "量縮拉回"
+        else:
+            event = ""
+        if events is not None:
+            average = df["Vol_MA20"].iloc[pos]
+            events.append({
+                "日期": df.index[pos].strftime("%Y-%m-%d"), "事件": event,
+                "收盤": close.iloc[pos], "前收": close.iloc[pos - 1],
+                "前日高點": high.iloc[pos - 1], "前20日高點": prior_high.iloc[pos],
+                "量比": volume.iloc[pos] / average if average > 0 else None,
+                "長均線": df["MA_long"].iloc[pos],
+            })
+        if confirmed and pos == len(df) - 1:
+            return "正式入選"
     return "觀察中" if watching else ""
 
 
@@ -252,152 +279,170 @@ def run_market_scanner(
     strategy_name: str,
     strategy_config: dict | None = None,
 ) -> pd.DataFrame:
-    """
-    全市場掃描主邏輯 (極速預算版：只算全市場數據，不過濾 UI 條件)
-    """
+    """Only publish rows that pass all base gates."""
     if strategy_config is None:
         from src.config_manager import get_strategy_config
         strategy_config = get_strategy_config(strategy_name)
 
-    cfg = strategy_config
-    timeframe = cfg["timeframe"]
-    short_ma = cfg["short_ma"]
-    long_ma = cfg["long_ma"]
-    n_days = cfg["n_days"]
-
     results = []
-    is_short_strategy = "空" in strategy_name or "死" in strategy_name
-
     for stock_id, df_raw in stock_dict.items():
-        # 🚫 排除非 4 位數字代號 (指數、ETF、Food食品指數等非個股)
-        if not (str(stock_id).isdigit() and len(str(stock_id)) == 4):
-            continue
-
-        lookback_bars = 350 if timeframe == "W" else 120
-        df_slice = df_raw.tail(lookback_bars).copy()
-
-        if len(df_slice) < 40:
-            continue
-
-        latest_close = df_slice["Close"].iloc[-1]
-        raw_avg_vol = (df_slice["Volume"] // 1000).tail(20).mean()
-
-        df = process_timeframe_and_ma(df_slice, timeframe, short_ma, long_ma)
-        if len(df) < (long_ma + 5):
-            continue
-
-        golden_cross = (
-            (df["MA_short"] > df["MA_long"])
-            & (df["MA_short"].shift(1) <= df["MA_long"].shift(1))
-        )
-        death_cross = (
-            (df["MA_short"] < df["MA_long"])
-            & (df["MA_short"].shift(1) >= df["MA_long"].shift(1))
-        )
-
-        entangled_crosses = (golden_cross | death_cross).tail(20).sum()
-        if entangled_crosses >= 3:
-            continue
-
-        current_ma_long = df["MA_long"].iloc[-1]
-        ma_long_prev = df["MA_long"].iloc[-4] if len(df) >= 4 else current_ma_long
-
-        if pd.isna(current_ma_long) or current_ma_long == 0:
-            continue
-
-        close_price = df["Close"].iloc[-1]
-        current_vol = df["Volume"].iloc[-1]
-        vol_ma20 = df["Volume"].rolling(20).mean().iloc[-1]
-
-        # 📌 計算每一根 K 棒距離最新資料日期的真實日曆天數 (解決周K會抓到20周的問題)
-        days_diff = (df.index[-1] - df.index).days
-
-        # ==========================================
-        # 📈 雙引擎指標計算
-        # ==========================================
-        if not is_short_strategy:
-            # 只要交叉發生在距離今天 n_days (例如 20 天) 以內，即算有效訊號
-            recent_cross_signal = (golden_cross & (days_diff <= n_days)).any()
-            ma_alignment = df["MA_short"].iloc[-1] > df["MA_long"].iloc[-1]
-            ma_trend = current_ma_long > ma_long_prev
-
-            bias_rate = (close_price - current_ma_long) / current_ma_long
-            support_holds = bias_rate >= -0.01  # 支撐不破
-
-            # 1. 抓取「昨天以前」近 20 日的最高價 (排除今天)
-            prev_high_20 = df["High"].iloc[:-1].tail(20).max()
-
-            # 2. 實質突破：今日收盤價必須「大於等於」前 20 日最高價 (無折扣)
-            is_real_breakout = close_price >= prev_high_20
-
-            # 3. K 棒實體強度：收盤價需位於今日高低振幅的上半部 60% 以上 (避免長上影線)
-            day_range = df["High"].iloc[-1] - df["Low"].iloc[-1]
-            is_strong_close = (close_price - df["Low"].iloc[-1]) >= (day_range * 0.6) if day_range > 0 else True
-
-            momentum_breakout = is_real_breakout and is_strong_close
-
-        else:
-            # ==========================================
-            # 📉 做空破底邏輯
-            # ==========================================
-            recent_cross_signal = (death_cross & (days_diff <= n_days)).any()
-            ma_alignment = df["MA_short"].iloc[-1] < df["MA_long"].iloc[-1]
-            ma_trend = current_ma_long < ma_long_prev
-
-            bias_rate = (current_ma_long - close_price) / current_ma_long
-            support_holds = bias_rate >= -0.01  # 壓力不破
-
-            # 抓取「昨天以前」近 20 日的最低價
-            prev_low_20 = df["Low"].iloc[:-1].tail(20).min()
-
-            # 實質跌破：收盤價小於等於前 20 日最低價
-            is_real_breakdown = close_price <= prev_low_20
-
-            # K 棒收在低點附近 (收在振幅下半部 40% 以下)
-            day_range = df["High"].iloc[-1] - df["Low"].iloc[-1]
-            is_weak_close = (close_price - df["Low"].iloc[-1]) <= (day_range * 0.4) if day_range > 0 else True
-
-            momentum_breakout = is_real_breakdown and is_weak_close
-
-        # 基礎門檻：連訊號或趨勢都沒有的，直接淘汰以省記憶體
-        if not (recent_cross_signal and ma_alignment and ma_trend):
-            continue
-
-        vol_shrink = current_vol < (vol_ma20 * VOLUME_SHRINK_RATIO)
-        vol_surge = current_vol >= (vol_ma20 * VOLUME_SURGE_RATIO)
-
-        # 判定是否為 3 天內新訊號
-        cross_mask = death_cross if is_short_strategy else golden_cross
-        cross_indices = df[cross_mask].index
-        is_new_signal = False
-        if len(cross_indices) > 0:
-            last_cross_date = cross_indices[-1]
-            days_since_cross = (df.index[-1] - last_cross_date).days
-            if days_since_cross <= (3 * (7 if timeframe == "W" else 1)):
-                is_new_signal = True
-
-        results.append({
-            "股票代號": stock_id,
-            "股票名稱": stock_id,
-            "最新收盤價": round(close_price, 2),
-            "20日均量(張)": int(raw_avg_vol),
-            "距長均線(%)": round(bias_rate * 100, 2),
-            "Bias_Rate": bias_rate,
-            "Support_Holds": support_holds,
-            "Momentum_Breakout": momentum_breakout,
-            "Vol_Shrink": vol_shrink,
-            "Pullback_State": "" if is_short_strategy else long_pullback_state(
-                df if timeframe == "D" else process_timeframe_and_ma(df_slice, "D", short_ma, long_ma)
-            ),
-            "Vol_Surge": vol_surge,
-            "Is_New": is_new_signal,
-            "Is_Emerging": is_emerging_stock(str(stock_id)),
-            "週期形態": "周K" if timeframe == "W" else "日K",
-            "資料日期": df_raw.index[-1].strftime("%Y-%m-%d"),
-        })
-
+        row = evaluate_stock(stock_id, df_raw, strategy_name, strategy_config)
+        if row is not None:
+            results.append(row)
     return pd.DataFrame(results)
 
+
+def evaluate_stock(stock_id, df_raw, strategy_name, cfg, *, trace=None):
+    """Capture rejected candidates for inspection without adding them to the scan."""
+    timeframe = cfg["timeframe"]
+    short_ma, long_ma = cfg["short_ma"], cfg["long_ma"]
+    n_days = cfg["n_days"]
+    is_short_strategy = "空" in strategy_name or "死" in strategy_name
+
+    if not (str(stock_id).isdigit() and len(str(stock_id)) == 4):
+        if trace is not None:
+            trace["error"] = "選股器僅掃描四位數字代號。"
+        return None
+
+    lookback_bars = 350 if timeframe == "W" else 120
+    df_slice = df_raw.tail(lookback_bars).copy()
+    if len(df_slice) < 40:
+        if trace is not None:
+            trace["error"] = f"僅有 {len(df_slice)} 筆日線，基本掃描至少需要 40 筆。"
+        return None
+
+    raw_avg_vol = (df_slice["Volume"] // 1000).tail(20).mean()
+    df = process_timeframe_and_ma(df_slice, timeframe, short_ma, long_ma)
+    if len(df) < long_ma + 5:
+        if trace is not None:
+            unit = "週" if timeframe == "W" else "日"
+            trace["error"] = f"現有 {len(df)} 根{unit} K，策略至少需要 {long_ma + 5} 根。"
+        return None
+
+    golden_cross = (
+        (df["MA_short"] > df["MA_long"])
+        & (df["MA_short"].shift(1) <= df["MA_long"].shift(1))
+    )
+    death_cross = (
+        (df["MA_short"] < df["MA_long"])
+        & (df["MA_short"].shift(1) >= df["MA_long"].shift(1))
+    )
+
+    entangled_crosses = (golden_cross | death_cross).tail(20).sum()
+    if entangled_crosses >= 3 and trace is None:
+        return None
+
+    current_ma_long = df["MA_long"].iloc[-1]
+    ma_long_prev = df["MA_long"].iloc[-4] if len(df) >= 4 else current_ma_long
+
+    if pd.isna(current_ma_long) or current_ma_long == 0 or pd.isna(raw_avg_vol):
+        if trace is not None:
+            trace["error"] = "長均線或成交量無法計算，無法可靠判定。"
+        return None
+
+    close_price = df["Close"].iloc[-1]
+    current_vol = df["Volume"].iloc[-1]
+    vol_ma20 = df["Volume"].rolling(20).mean().iloc[-1]
+
+    # 交叉當日為第 0 日。週 K 的週五標記可能落在休市日或尚未到來，
+    # 先對回該週最後一筆已知日線，再按後續日 K 根數計算。
+    cross_mask = death_cross if is_short_strategy else golden_cross
+    cross_indices = df.index[cross_mask]
+    last_cross_date = None
+    cross_age = None
+    if len(cross_indices):
+        end_pos = df_slice.index.searchsorted(cross_indices[-1], side="right")
+        last_cross_date = df_slice.index[end_pos - 1]
+        cross_age = len(df_slice) - end_pos
+    recent_cross_signal = cross_age is not None and cross_age <= n_days
+
+    # ==========================================
+    # 📈 雙引擎指標計算
+    # ==========================================
+    if not is_short_strategy:
+        ma_alignment = df["MA_short"].iloc[-1] > df["MA_long"].iloc[-1]
+        ma_trend = current_ma_long > ma_long_prev
+
+        bias_rate = (close_price - current_ma_long) / current_ma_long
+        support_holds = bias_rate >= -0.01  # 支撐不破
+
+        # 1. 抓取「昨天以前」近 20 日的最高價 (排除今天)
+        prev_high_20 = df["High"].iloc[:-1].tail(20).max()
+
+        # 2. 實質突破：今日收盤價必須「大於等於」前 20 日最高價 (無折扣)
+        is_real_breakout = close_price >= prev_high_20
+
+        # 3. K 棒實體強度：收盤價需位於今日高低振幅的上半部 60% 以上 (避免長上影線)
+        day_range = df["High"].iloc[-1] - df["Low"].iloc[-1]
+        is_strong_close = (close_price - df["Low"].iloc[-1]) >= (day_range * 0.6) if day_range > 0 else True
+
+        momentum_breakout = is_real_breakout and is_strong_close
+
+    else:
+        # ==========================================
+        # 📉 做空破底邏輯
+        # ==========================================
+        ma_alignment = df["MA_short"].iloc[-1] < df["MA_long"].iloc[-1]
+        ma_trend = current_ma_long < ma_long_prev
+
+        bias_rate = (current_ma_long - close_price) / current_ma_long
+        support_holds = bias_rate >= -0.01  # 壓力不破
+
+        # 抓取「昨天以前」近 20 日的最低價
+        prev_low_20 = df["Low"].iloc[:-1].tail(20).min()
+
+        # 實質跌破：收盤價小於等於前 20 日最低價
+        is_real_breakdown = close_price <= prev_low_20
+
+        # K 棒收在低點附近 (收在振幅下半部 40% 以下)
+        day_range = df["High"].iloc[-1] - df["Low"].iloc[-1]
+        is_weak_close = (close_price - df["Low"].iloc[-1]) <= (day_range * 0.4) if day_range > 0 else True
+
+        momentum_breakout = is_real_breakdown and is_weak_close
+
+    # 基礎門檻：連訊號或趨勢都沒有的，直接淘汰以省記憶體
+    eligible = entangled_crosses < 3 and recent_cross_signal and ma_alignment and ma_trend
+    if not eligible and trace is None:
+        return None
+
+    vol_shrink = current_vol < (vol_ma20 * VOLUME_SHRINK_RATIO)
+    vol_surge = current_vol >= (vol_ma20 * VOLUME_SURGE_RATIO)
+
+    is_new_signal = cross_age is not None and cross_age <= 3
+
+    events = [] if trace is not None else None
+    row = {
+        "股票代號": stock_id,
+        "股票名稱": stock_id,
+        "最新收盤價": round(close_price, 2),
+        "20日均量(張)": int(raw_avg_vol),
+        "距長均線(%)": round(bias_rate * 100, 2),
+        "Bias_Rate": bias_rate,
+        "Support_Holds": support_holds,
+        "Momentum_Breakout": momentum_breakout,
+        "Vol_Shrink": vol_shrink,
+        "Pullback_State": "" if is_short_strategy else long_pullback_state(
+            df if timeframe == "D" else process_timeframe_and_ma(df_slice, "D", short_ma, long_ma), events
+        ),
+        "Vol_Surge": vol_surge,
+        "Is_New": is_new_signal,
+        "Is_Emerging": is_emerging_stock(str(stock_id)),
+        "週期形態": "周K" if timeframe == "W" else "日K",
+        "資料日期": df_raw.index[-1].strftime("%Y-%m-%d"),
+    }
+    if trace is not None:
+        trace.update(
+            row=row, events=events, crosses=int(entangled_crosses),
+            last_cross=last_cross_date, cross_age=cross_age,
+            recent=recent_cross_signal, aligned=ma_alignment, trending=ma_trend,
+            short=df["MA_short"].iloc[-1], long=current_ma_long, previous=ma_long_prev,
+            volume=current_vol, average=vol_ma20,
+            level=prev_low_20 if is_short_strategy else prev_high_20,
+            broke=is_real_breakdown if is_short_strategy else is_real_breakout,
+            candle=is_weak_close if is_short_strategy else is_strong_close,
+            position=(close_price - df["Low"].iloc[-1]) / day_range if day_range > 0 else None,
+        )
+    return row if eligible else None
 
 def calculate_screen_win_rate(
     df_raw: pd.DataFrame,
