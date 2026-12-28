@@ -355,3 +355,24 @@
 @media (min-width:901px) and (max-width:995px) {
   .st-key-workspace>[data-testid="stHorizontalBlock"]>div:first-child {min-width:0}
 }
+
+/* Streamlit Cloud places its actions above the workspace at the top right. */
+.stApp:has([data-testid="stToolbarActionButton"]) .st-key-masthead {
+  padding-right: 112px;
+}
+@media (max-width: 535px) {
+  .stApp:has([data-testid="stToolbarActionButton"]) .st-key-masthead {
+    padding-right: 0;
+  }
+  .stApp:has([data-testid="stToolbarActionButton"]) .st-key-masthead [data-testid="stHorizontalBlock"] {
+    grid-template-columns: minmax(0,1fr) 77px 102px;
+    row-gap: 6px;
+  }
+  .stApp:has([data-testid="stToolbarActionButton"]) .st-key-masthead [data-testid="stColumn"]:first-child {
+    grid-column: 1 / -1;
+    min-height: 48px;
+  }
+  .stApp:has([data-testid="stToolbarActionButton"]) .st-key-masthead [data-testid="stColumn"]:nth-child(2) {
+    grid-column: 2;
+  }
+}
